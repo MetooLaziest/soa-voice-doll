@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+data/
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite*
+.DS_Store
+firmware/**/config.h
+firmware/**/secrets.h
+firmware/**/config.local.h
+build/
