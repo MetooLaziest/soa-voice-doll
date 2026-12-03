@@ -1,7 +1,7 @@
 """HTTP bridge between a push-to-talk ESP32 and the three cloud APIs."""
 import argparse
 import getpass
-import hmac
+from contextlib import closing
 import json
 import os
 import secrets
@@ -9,8 +9,12 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import console
-import providers
+if __package__:
+    from . import console, providers, roster
+else:
+    import console
+    import providers
+    import roster
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,22 +79,53 @@ class Handler(BaseHTTPRequestHandler):
     def status(self, code, message):
         self.reply(code, "application/json", json.dumps({"status": message}).encode())
 
+    def doll_id(self):
+        with closing(console._connect(self.server.db_path)) as db:
+            return roster.device_id(db, self.headers.get("Authorization", ""), self.server.authorization)
+
     def do_GET(self):
         if self.path == "/healthz":
             self.status(200, "ok")
+        elif self.path == "/api/skills/light":
+            doll_id = self.doll_id()
+            if not doll_id:
+                return self.status(401, "invalid_device_token")
+            with closing(console._connect(self.server.db_path)) as db:
+                row = db.execute("SELECT t.light,l.enabled FROM dolls d JOIN templates t ON t.id=d.template_id "
+                                 "LEFT JOIN light_state l ON l.doll_id=d.id WHERE d.id=?", (doll_id,)).fetchone()
+            if not row["light"]:
+                return self.status(403, "skill_disabled")
+            state = row["enabled"]
+            self.reply(200, "application/json", json.dumps({"on": None if state is None else bool(state)}).encode())
         elif not console.handle_web(self, self.server.db_path):
             self.status(404, "not_found")
 
     def do_POST(self):
-        if self.path != "/api/turn":
+        if self.path not in ("/api/turn", "/api/nfc-memory"):
             if not console.handle_web(self, self.server.db_path):
                 self.status(404, "not_found")
             return
-        expected = self.server.authorization
-        auth = self.headers.get("Authorization", "").encode("utf-8")
-        if not hmac.compare_digest(auth, expected):
+        doll_id = self.doll_id()
+        if not doll_id:
             self.status(401, "invalid_device_token")
             return
+        if self.path == "/api/nfc-memory":
+            if self.headers.get_content_type() != "application/json":
+                return self.status(415, "expected_json")
+            sizes = self.headers.get_all("Content-Length", [])
+            if (len(sizes) != 1 or not sizes[0].isascii() or not sizes[0].isdigit()
+                    or len(sizes[0]) > 4 or not 0 < int(sizes[0]) <= 4096 or self.headers.get("Transfer-Encoding")):
+                return self.status(400, "invalid_length")
+            try:
+                data = json.loads(self.rfile.read(int(sizes[0])))
+                if not isinstance(data, dict):
+                    raise ValueError()
+                with closing(console._connect(self.server.db_path)) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    roster.add_nfc(db, doll_id, data.get("event_id"), data.get("memory"))
+            except (ValueError, RecursionError):
+                return self.status(400, "invalid_event")
+            return self.status(200, "ok")
         if self.headers.get_content_type() != "audio/wav":
             self.status(415, "expected_audio_wav")
             return
@@ -110,14 +145,15 @@ class Handler(BaseHTTPRequestHandler):
             if len(body) != length or not valid_wav(body):
                 self.status(400, "expected_16khz_mono_pcm16_wav")
                 return
-            settings = console.get_settings(self.server.db_path)
+            with closing(console._connect(self.server.db_path)) as db:
+                settings = roster.profile(db, doll_id)
             base = settings["llm_base_url"].rstrip("/")
             keys = {key: os.environ.get(key, "").strip() for key in CLOUD_KEYS}
             if base not in providers.allowed_llm_bases() or not all(keys.values()):
                 self.status(503, "check_server_config")
                 return
             try:
-                pcm = providers.run_turn(body, settings, keys)
+                pcm, result = providers.run_agent_turn(body, settings, keys)
             except providers.NoSpeech:
                 self.status(422, "no_speech")
                 return
@@ -125,6 +161,9 @@ class Handler(BaseHTTPRequestHandler):
                 stage = getattr(err, "stage", "")
                 self.status(502, stage + "_failed" if stage in {"asr", "llm", "tts"} else "provider_failed")
                 return
+            with closing(console._connect(self.server.db_path)) as db, db:
+                if not roster.finish_turn(db, settings, result):
+                    return self.status(409, "profile_changed")
             self.reply(200, "audio/pcm", pcm)
         finally:
             self.server.turn_slot.release()
@@ -135,8 +174,8 @@ def make_server(host, port, db_path, device_token):
         raise ValueError("DEVICE_TOKEN 需要至少 32 位可打印 ASCII 字符。运行 init 可自动生成。")
     server = ThreadingHTTPServer((host, port), Handler)
     server.db_path = db_path
-    server.authorization = ("Bearer " + device_token).encode("ascii")
-    # This reference build supports one toy and one paid turn in flight.
+    server.authorization = "Bearer " + device_token
+    # This reference build supports one paid turn in flight across registered toys.
     server.turn_slot = threading.BoundedSemaphore(1)
     return server
 

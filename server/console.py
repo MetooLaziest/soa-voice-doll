@@ -1,4 +1,4 @@
-"""管理端。设备端只读取 settings，本模块负责账号、会话与表单。"""
+"""管理端的账号、会话、表单和访问权限。"""
 import hashlib
 import hmac
 import html
@@ -14,8 +14,10 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 if __package__:
+    from . import management
     from .providers import allowed_llm_bases
 else:
+    import management
     from providers import allowed_llm_bases
 
 
@@ -69,7 +71,7 @@ def create_account(db_path, username, role, password):
 def get_settings(db_path):
     with closing(_connect(db_path)) as db:
         row = db.execute("SELECT llm_base_url,llm_model,persona,tts_model,tts_voice "
-                         "FROM settings WHERE id=1").fetchone()
+                         "FROM templates WHERE id=1").fetchone()
         return dict(row)
 
 
@@ -107,11 +109,11 @@ def _form(handler):
         raise ValueError("仅接受网页表单。")
     try:
         size = int(handler.headers.get("Content-Length", "0"))
-        if not 0 < size <= 65536:
+        if not 0 < size <= 128 * 1024:
             raise ValueError()
         body = handler.rfile.read(size).decode("utf-8")
         pairs = parse_qs(body, keep_blank_values=True, strict_parsing=True,
-                         max_num_fields=12, errors="strict")
+                         max_num_fields=24, errors="strict")
         if any(len(entries) != 1 for entries in pairs.values()):
             raise ValueError()
     except (UnicodeError, ValueError):
@@ -217,29 +219,13 @@ def _login(handler, db, data, jar):
         _cookie(handler, "soa_session", token, SESSION_TTL), _cookie(handler, "soa_login", "", 0)])
 
 
-def _dashboard(handler, session, settings):
+def _dashboard(handler, session, db):
     esc = html.escape
     admin = session["role"] == "admin"
     role = "管理员" if admin else "开发者（只读）"
     content = [f"<p>{esc(session['username'])} · {role}</p>"]
     csrf = f'<input type="hidden" name="csrf" value="{esc(session["csrf"])}">'
-    if admin:
-        content += ['<form method="post" action="/admin/settings">', csrf]
-        for name, label in FIELDS.items():
-            value = esc(settings[name])
-            content.append(f'<label for="{name}">{label}</label>')
-            if name == "llm_base_url":
-                choices = [f'<option{" selected" if url == settings[name] else ""} value="{esc(url)}">{esc(url)}</option>'
-                           for url in sorted(allowed_llm_bases())]
-                content.append(f'<select id="{name}" name="{name}" required>{"".join(choices)}</select>')
-            elif name == "persona":
-                content.append(f'<textarea id="{name}" name="{name}" maxlength="4000" required>{value}</textarea>')
-            else:
-                content.append(f'<input id="{name}" name="{name}" value="{value}" maxlength="160" required>')
-        content.append("<button>保存配置</button></form>")
-    else:
-        content.append("<dl>" + "".join(f"<dt>{label}</dt><dd>{esc(settings[name])}</dd>"
-                                        for name, label in FIELDS.items()) + "</dl>")
+    content.append(management.dashboard(db, admin, csrf, allowed_llm_bases(), FIELDS))
     content.append("<p>供应商密钥由部署者在服务端 .env 配置。保存的设置在下一轮对话生效。</p>")
     content.append(f'<form method="post" action="/admin/logout">{csrf}<button>退出登录</button></form>')
     return _reply(handler, 200, _page("玩偶语音配置", "".join(content)))
@@ -255,8 +241,9 @@ def handle_web(handler, db_path):
     with closing(_connect(db_path)) as db:
         session = _session(db, token)
         if handler.command == "GET" and path == "/admin":
-            return _dashboard(handler, session, get_settings(db_path)) if session else _login_page(handler)
-        if handler.command != "POST" or path not in ("/admin/login", "/admin/settings", "/admin/logout"):
+            return _dashboard(handler, session, db) if session else _login_page(handler)
+        action = path.removeprefix("/admin/")
+        if handler.command != "POST" or action not in management.ACTIONS | {"login","settings","logout"}:
             return _message(handler, 404, "此页面不存在。")
         try:
             data = _form(handler)
@@ -274,11 +261,22 @@ def handle_web(handler, db_path):
             return _reply(handler, 303, redirect=True, cookies=[_cookie(handler, "soa_session", "", 0)])
         if session["role"] != "admin":
             return _message(handler, 403, "只有管理员可以修改设置。")
+        if action in management.ACTIONS:
+            try:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    token = management.change(db, action, data, _validated)
+            except (ValueError, sqlite3.IntegrityError) as error:
+                reason = str(error) if isinstance(error, ValueError) else "名称重复或模板正在使用。"
+                return _message(handler, 400, reason)
+            if token:
+                return _message(handler, 200, "设备令牌仅显示本次。填入此板 config.h 的 DEVICE_TOKEN：" + token)
+            return _reply(handler, 303, redirect=True)
         try:
             settings = _validated(data)
         except ValueError as error:
             return _message(handler, 400, str(error))
         with db:
-            db.execute("UPDATE settings SET llm_base_url=:llm_base_url,llm_model=:llm_model,"
+            db.execute("UPDATE templates SET revision=revision+1,llm_base_url=:llm_base_url,llm_model=:llm_model,"
                        "persona=:persona,tts_model=:tts_model,tts_voice=:tts_voice WHERE id=1", settings)
         return _reply(handler, 303, redirect=True)

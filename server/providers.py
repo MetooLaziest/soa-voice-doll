@@ -13,6 +13,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+if __package__:
+    from . import agent
+else:
+    import agent
+
+
 BEIJING_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 TTS_URL = "https://api.minimax.cn/v1/t2a_v2"
 RATE = 16_000
@@ -125,13 +131,9 @@ def _text(stage, result):
         raise ProviderError(stage) from None
 
 
-def run_turn(wav_bytes, settings, secrets):
-    """Return 16 kHz mono s16le. Invalid input raises ValueError; cloud errors carry a stage."""
+def transcribe(wav_bytes, secrets):
+    """校验 WAV，转写为本轮文本，不保存录音。"""
     wave_pcm(wav_bytes, MAX_RECORD_SECONDS)
-    base = settings["llm_base_url"].strip().rstrip("/")
-    if base not in allowed_llm_bases():
-        raise ProviderError("llm")
-
     # Send a data URI so the ASR service can transcribe without a public upload or storage URL.
     audio_uri = "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii")
     asr = _post("asr", _asr_base() + "/chat/completions", secrets.get("DASHSCOPE_API_KEY"), {
@@ -140,16 +142,20 @@ def run_turn(wav_bytes, settings, secrets):
             {"type": "input_audio", "input_audio": {"data": audio_uri}},
         ]}],
     })
-    transcript = _text("asr", asr)
+    return _text("asr", asr)
+
+
+def generate(messages, settings, secrets):
+    base = settings["llm_base_url"].strip().rstrip("/")
+    if base not in allowed_llm_bases():
+        raise ProviderError("llm")
     llm = _post("llm", base + "/chat/completions", secrets.get("LLM_API_KEY"), {
-        "model": settings["llm_model"], "stream": False, "max_tokens": 128,
-        "messages": [
-            {"role": "system", "content": settings["persona"]
-             + "\n用适合扬声器朗读的一两句话回答，尽量在60个汉字以内。"},
-            {"role": "user", "content": transcript},
-        ],
+        "model": settings["llm_model"], "stream": False, "max_tokens": 256, "messages": messages,
     })
-    answer = _text("llm", llm)
+    return _text("llm", llm)
+
+
+def synthesize(answer, settings, secrets):
     speech = _post("tts", TTS_URL, secrets.get("MINIMAX_API_KEY"), {
         "model": settings["tts_model"], "text": answer, "stream": False,
         "voice_setting": {"voice_id": settings["tts_voice"]},
@@ -163,3 +169,24 @@ def run_turn(wav_bytes, settings, secrets):
         return wave_pcm(audio, MAX_REPLY_SECONDS)
     except (KeyError, TypeError, ValueError):
         raise ProviderError("tts") from None
+
+def run_agent_turn(wav_bytes, settings, secrets):
+    if settings["llm_base_url"].rstrip("/") not in allowed_llm_bases():
+        raise ProviderError("llm")
+    transcript = transcribe(wav_bytes, secrets)
+    try:
+        result = agent.decide(settings, transcript, lambda msgs: generate(msgs, settings, secrets))
+    except (ValueError, RecursionError):
+        raise ProviderError("llm") from None
+    return synthesize(result.answer, settings, secrets), result
+
+
+def run_turn(wav_bytes, settings, secrets):
+    """Legacy stateless adapter for integrations which supply a settings dictionary."""
+    if settings["llm_base_url"].rstrip("/") not in allowed_llm_bases():
+        raise ProviderError("llm")
+    transcript = transcribe(wav_bytes, secrets)
+    answer = generate([{"role": "system", "content": settings["persona"] +
+                        "\n用适合扬声器朗读的一两句话回答，尽量在60个汉字以内。"},
+                       {"role": "user", "content": transcript}], settings, secrets)
+    return synthesize(answer, settings, secrets)

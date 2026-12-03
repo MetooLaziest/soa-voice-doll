@@ -87,10 +87,45 @@ class ConsoleTest(unittest.TestCase):
         self.cookies["soa_session"] = session
         self.assertEqual(self.request("POST", "/admin/settings", csrf=csrf, **settings).status, 401)
 
+    def test_template_entity_and_style_forms(self):
+        csrf = self.login("admin")
+        fields = dict(console.get_settings(self.db), id=0, revision=0, name="星港值班员",
+                      e=48, s=52, t=21, j=88, blocked="暗号", world="星港", light="1")
+        def post(action, **data):
+            return self.request("POST", "/admin/" + action, csrf=csrf, **data)
+        self.assertEqual(post("template", **dict(fields, e=120)).status, 400)
+        self.assertEqual(post("template", **fields).status, 303)
+        response = post("create-device", name="二号", template_id=2)
+        self.assertEqual(response.status, 200)
+        token = re.search(r"DEVICE_TOKEN：([A-Za-z0-9_-]+)", response.wfile.getvalue().decode())[1]
+        page = self.request("GET", "/admin").wfile.getvalue().decode()
+        self.assertNotIn(token, page)
+        self.assertIn("ISFJ", page)
+        self.assertEqual(post("delete-template", id=2).status, 400)
+        self.assertEqual(post("style", type="ISFJ", prompt="先问候，再讲星港故事").status, 303)
+        edited = dict(fields, id=2, revision=0, e=99, world="新星港")
+        self.assertEqual(post("template", **edited).status, 303)
+        self.assertEqual(post("template", **edited).status, 400)
+        with sqlite3.connect(self.db) as db:
+            db.row_factory = sqlite3.Row
+            view = console.management.roster.profile(db, 2)
+            self.assertEqual((view["e"], view["world"], view["style"]), (48, "新星港", "先问候，再讲星港故事"))
+        self.assertEqual(post("entity", id=2, revision=0, name="二号", e=12, s=15, t=25, j=35).status, 303)
+        self.assertEqual(post("rebind", id=2, revision=1, template_id=1).status, 400)
+        self.assertEqual(post("rebind", id=2, revision=1, template_id=1, confirm="1").status, 303)
+        self.assertEqual(post("delete-template", id=2).status, 303)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT template_id,e FROM dolls WHERE id=2").fetchone(), (1, 50))
+        self.assertEqual(post("forget", id=2, revision=2, confirm="1").status, 303)
+        self.assertEqual(post("rotate", id=2, revision=3, confirm="1").status, 200)
+        self.assertEqual(post("rotate", id=2, revision=3, confirm="1").status, 400)
+
     def test_developer_is_read_only(self):
         csrf = self.login("developer")
         self.assertNotIn(b'action="/admin/settings"', self.request("GET", "/admin").wfile.getvalue())
         self.assertEqual(self.request("POST", "/admin/settings", csrf=csrf, **console.get_settings(self.db)).status, 403)
+        for action in console.management.ACTIONS:
+            self.assertEqual(self.request("POST", "/admin/" + action, csrf=csrf).status, 403)
         with sqlite3.connect(self.db) as db:
             db.execute("UPDATE sessions SET expires=0")
         self.assertEqual(self.request("POST", "/admin/logout", csrf=csrf).status, 401)

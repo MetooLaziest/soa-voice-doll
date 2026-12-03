@@ -5,7 +5,7 @@ constexpr char WIFI_SSID[] = "";
 constexpr char WIFI_PASSWORD[] = "";
 // 用服务器的局域网 IP 或 HTTPS 域名，保留完整路径。HTTP 仅用于可信局域网调试。
 constexpr char TURN_URL[] = "http://192.168.1.50:8080/api/turn";
-constexpr char DEVICE_TOKEN[] = "";  // 复制服务端初始化生成的 .env 中的同名值
+constexpr char DEVICE_TOKEN[] = "";  // 默认实体取自服务端 .env，额外实体取自后台绑定结果
 // HTTPS 请将签发服务器证书的根 CA（PEM）放在括号内，保留换行。
 constexpr char ROOT_CA[] = R"PEM()PEM";
 
